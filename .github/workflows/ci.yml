@@ -127,9 +127,21 @@ jobs:
       - name: checkout the code
         uses: actions/checkout@v6.1.0 
 
-      - name: Build Backend docker image 
-        working-directory: ./backend
-        run: docker build -t khaledalsherbini/taskmanager-backend:${{ github.sha }} . 
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+      
+      - name: docker build 
+        uses: docker/build-push-action@v7.4.0
+        env:
+          BUILDKIT_PROGRESS: plain
+        with:
+          context: ./backend 
+          push: false
+          load: true
+          file: ./backend/Dockerfile 
+          tags: khaledalsherbini/taskmanager-backend:${{ github.sha }}
+          cache-from: type=gha,scope=backend
+          cache-to: type=gha,mode=max,scope=backend 
 
       - name: Trivy Security Scan for Backend
         uses: aquasecurity/trivy-action@v0.36.0
