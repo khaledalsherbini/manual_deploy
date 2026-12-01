@@ -6,8 +6,31 @@ on:
       - main
 
 jobs:
-  frontend:
+  
+  changes:
     runs-on: ubuntu-latest
+    outputs:
+      frontend: ${{ steps.filter.outputs.frontend }}
+      backend: ${{ steps.filter.outputs.backend }} 
+
+    steps:
+    - name: checkout the code
+      uses: actions/checkout@v6.1.0
+
+    - name: Filter changes
+      id: filter
+      uses: dorny/paths-filter@v3.5.0
+      with:
+        filters: |
+          frontend:
+            - 'frontend/**'
+          backend:
+            - 'backend/**'
+ 
+  frontend:
+    runs-on: ubuntu-latest 
+    needs: changes
+    if: needs.changes.outputs.frontend == 'true'
     steps:
       
       - name: checkout the code
@@ -34,6 +57,8 @@ jobs:
   
   backend:
     runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.outputs.backend == 'true'
     steps:
       - name: checkout the code
         uses: actions/checkout@v6.1.0
@@ -49,10 +74,12 @@ jobs:
         working-directory: ./backend
         run: npm ci 
 
-  docker-build:
+
+  build-frontend: 
     runs-on: ubuntu-latest
-    needs: [ frontend , backend ] 
-    steps:
+    needs: [changes,frontend]
+    if: needs.changes.outputs.frontend == 'true'
+    steps: 
       - name: checkout the code
         uses: actions/checkout@v6.1.0 
 
@@ -63,12 +90,29 @@ jobs:
       - name: Trivy Security Scan for Frontend
         uses: aquasecurity/trivy-action@v0.36.0
         with:
-          image-ref: 'khaledalsherbini/taskmanager-frontend:${{ github.sha }}'
-          format: 'table'
-          scan-type: image
-          exit-code: '1'
-          ignore-unfixed: false
-          severity: 'CRITICAL,HIGH'
+         image-ref: 'khaledalsherbini/taskmanager-frontend:${{ github.sha }}'
+         format: 'table'
+         scan-type: image
+         exit-code: '1'
+         ignore-unfixed: false
+         severity: 'CRITICAL,HIGH' 
+
+      - name: Docker Hub login
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }} 
+          password: ${{ secrets.DOCKERHUB_TOKEN }} 
+
+      - name: Push Frontend Image to Docker Hub
+        run : docker push khaledalsherbini/taskmanager-frontend:${{ github.sha }}       
+
+  build-backend:
+    runs-on: ubuntu-latest
+    needs: [changes,backend]
+    if: needs.changes.outputs.backend == 'true'
+    steps:
+      - name: checkout the code
+        uses: actions/checkout@v6.1.0 
 
       - name: Build Backend docker image 
         working-directory: ./backend
@@ -82,95 +126,158 @@ jobs:
           scan-type: image
           exit-code: '1'
           ignore-unfixed: false
-          severity: 'CRITICAL,HIGH'
+          severity: 'CRITICAL,HIGH' 
 
       - name: Docker Hub login
         uses: docker/login-action@v3
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }} 
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
-     
-      - name: Push Images to Docker Hub
-        run : | 
-           docker push khaledalsherbini/taskmanager-frontend:${{ github.sha }}
-           docker push khaledalsherbini/taskmanager-backend:${{ github.sha }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }} 
+
+      - name: Push Backend Image to Docker Hub
+        run : docker push khaledalsherbini/taskmanager-backend:${{ github.sha }}      
+ 
+   
 
   deploy:
-    runs-on: ubuntu-latest
-    needs:  docker-build
-    steps:
+   runs-on: ubuntu-latest
+   needs: [changes,build-frontend, build-backend] 
+   if: |
+     always() &&
+     (needs.changes.outputs.frontend == 'true' || needs.changes.outputs.backend == 'true') &&
+     (needs.changes.outputs.frontend != 'true' || needs.build-frontend.result == 'success') &&
+     (needs.changes.outputs.backend != 'true' || needs.build-backend.result == 'success') 
+ 
+   steps:
+        
+        - name: Checkout repository
+          uses: actions/checkout@v6.1.0
        
-       - name: Checkout repository
-         uses: actions/checkout@v6.1.0
-      
-       - name: Setup ssh
-         uses: webfactory/ssh-agent@v0.9.0
-         with:
-           ssh-private-key: ${{ secrets.EC2_SSH_KEY }} 
+        - name: Setup ssh
+          uses: webfactory/ssh-agent@v0.9.0
+          with:
+            ssh-private-key: ${{ secrets.EC2_SSH_KEY }} 
+ 
+        - name: Add EC2 to known_hosts
+          env:
+            EC2_KNOWN_HOSTS: ${{ secrets.EC2_KNOWN_HOSTS }}
+          run: |
+           mkdir -p ~/.ssh
+           printf '%s\n' "$EC2_KNOWN_HOSTS" >> ~/.ssh/known_hosts
+           chmod 600 ~/.ssh/known_hosts 
+ 
+        - name: Create deployment directory
+          env:
+            EC2_HOST: ${{ secrets.EC2_HOST }}
+            EC2_USER: ${{ secrets.EC2_USER }}
+          run: |
+            ssh "$EC2_USER@$EC2_HOST" "mkdir -p ~/taskmanager"
+ 
+        - name: Copy Compose file to EC2 and db migration file
+          env:
+            EC2_HOST: ${{ secrets.EC2_HOST }}
+            EC2_USER: ${{ secrets.EC2_USER }}
+          run: |
+           scp docker-compose.yml "$EC2_USER@$EC2_HOST:~/taskmanager/docker-compose.yml"
+           ssh "$EC2_USER@$EC2_HOST" "mkdir -p ~/taskmanager/database/migrations"
+           scp database/migrations/001_create_tasks.sql "$EC2_USER@$EC2_HOST:~/taskmanager/database/migrations/001_create_tasks.sql" 
+ 
+        - name: Retrieve Current Image Tags from EC2
+          id: retrieve-image-tags
+          env:
+            EC2_HOST: ${{ secrets.EC2_HOST }}
+            EC2_USER: ${{ secrets.EC2_USER }}
+          run: |
+             ssh "$EC2_USER@$EC2_HOST" '
+              set -e
+              cd ~/taskmanager
+ 
+              test -f .env
+ 
+              grep "^FRONTEND_IMAGE_TAG=" .env
+              grep "^BACKEND_IMAGE_TAG=" .env
+              ' >> "$GITHUB_OUTPUT" 
 
-       - name: Add EC2 to known_hosts
-         env:
-           EC2_KNOWN_HOSTS: ${{ secrets.EC2_KNOWN_HOSTS }}
-         run: |
-          mkdir -p ~/.ssh
-          printf '%s\n' "$EC2_KNOWN_HOSTS" >> ~/.ssh/known_hosts
-          chmod 600 ~/.ssh/known_hosts 
-
-       - name: Create deployment directory
-         env:
-           EC2_HOST: ${{ secrets.EC2_HOST }}
-           EC2_USER: ${{ secrets.EC2_USER }}
-         run: |
-           ssh "$EC2_USER@$EC2_HOST" "mkdir -p ~/taskmanager"
-
-       - name: Copy Compose file to EC2 and db migration file
-         env:
-           EC2_HOST: ${{ secrets.EC2_HOST }}
-           EC2_USER: ${{ secrets.EC2_USER }}
-         run: |
-          scp docker-compose.yml "$EC2_USER@$EC2_HOST:~/taskmanager/docker-compose.yml"
-          ssh "$EC2_USER@$EC2_HOST" "mkdir -p ~/taskmanager/database/migrations"
-          scp database/migrations/001_create_tasks.sql "$EC2_USER@$EC2_HOST:~/taskmanager/database/migrations/001_create_tasks.sql"
-      
-       - name: Retrieve DB password from AWS Secrets Manager
-         env:
-           EC2_HOST: ${{ secrets.EC2_HOST }}
-           EC2_USER: ${{ secrets.EC2_USER }}
-           GIT_COMMIT: ${{ github.sha }}
-         run: |
-           ssh "$EC2_USER@$EC2_HOST" "GIT_COMMIT='$GIT_COMMIT' bash -s" <<'REMOTE'
-           set -euo pipefail
-
-           cd ~/taskmanager
-
-           DB_PASSWORD=$(aws secretsmanager get-secret-value \
-           --secret-id taskmanager/prod/database \
-           --region eu-north-1 \
-           --query SecretString \
-           --output text |
-           jq -er ".DB_PASSWORD")
-
-           umask 077
-          
-           printf 'DB_PASSWORD=%s\nIMAGE_TAG=%s\n' \
-            "$DB_PASSWORD" "$GIT_COMMIT" > .env.tmp 
-          
-           chmod 600 .env.tmp 
-          
-           mv .env.tmp .env
-           REMOTE
-      
-       - name: Deploy application on EC2
-         env:
-           EC2_HOST: ${{ secrets.EC2_HOST }}
-           EC2_USER: ${{ secrets.EC2_USER }}
+        - name: Calculate Final Image Tags
+          id: final-tags
+          env:
+            GIT_COMMIT: ${{ github.sha }}
+            FRONTEND_CHANGED: ${{ needs.changes.outputs.frontend }}
+            BACKEND_CHANGED: ${{ needs.changes.outputs.backend }}
+            OLD_FRONTEND_TAG: ${{ steps.retrieve-image-tags.outputs.FRONTEND_IMAGE_TAG }}
+            OLD_BACKEND_TAG: ${{ steps.retrieve-image-tags.outputs.BACKEND_IMAGE_TAG }}
+          run: |
+            if [ "$FRONTEND_CHANGED" = "true" ]; then
+              FRONTEND_TAG="$GIT_COMMIT"
+            else
+              FRONTEND_TAG="$OLD_FRONTEND_TAG"
+            fi
+        
+            if [ "$BACKEND_CHANGED" = "true" ]; then
+              BACKEND_TAG="$GIT_COMMIT"
+            else
+              BACKEND_TAG="$OLD_BACKEND_TAG"
+            fi
+        
+            echo "frontend_tag=$FRONTEND_TAG" >> "$GITHUB_OUTPUT"
+            echo "backend_tag=$BACKEND_TAG" >> "$GITHUB_OUTPUT"
+       
+        - name: Retrieve DB password from AWS Secrets Manager and Image Tags
+          env:
+            EC2_HOST: ${{ secrets.EC2_HOST }}
+            EC2_USER: ${{ secrets.EC2_USER }}
+            FRONTEND_TAG: ${{ steps.final-tags.outputs.frontend_tag }}
+            BACKEND_TAG: ${{ steps.final-tags.outputs.backend_tag }}
+          run: |
+            ssh "$EC2_USER@$EC2_HOST" \
+            "FRONTEND_TAG='$FRONTEND_TAG' BACKEND_TAG='$BACKEND_TAG' bash -s" <<'REMOTE'
+            set -euo pipefail
+ 
+            cd ~/taskmanager
+ 
+            DB_PASSWORD=$(aws secretsmanager get-secret-value \
+            --secret-id taskmanager/prod/database \
+            --region eu-north-1 \
+            --query SecretString \
+            --output text |
+            jq -er ".DB_PASSWORD")
+ 
+            umask 077
            
-         run: |
-           ssh "$EC2_USER@$EC2_HOST" '
-             cd ~/taskmanager
-             sudo docker compose pull
-             sudo docker compose up -d db
-             sudo docker compose run --rm migration
-             sudo docker compose up -d --no-deps backend
-             sudo docker compose up -d frontend
-           '
+            printf 'DB_PASSWORD=%s\nFRONTEND_IMAGE_TAG=%s\nBACKEND_IMAGE_TAG=%s\n' \
+             "$DB_PASSWORD" "$FRONTEND_TAG" "$BACKEND_TAG" > .env.tmp 
+           
+            chmod 600 .env.tmp 
+           
+            mv .env.tmp .env
+            REMOTE
+       
+ 
+        - name: Deploy Frontend
+          if: needs.changes.outputs.frontend == 'true'
+          env:
+            EC2_HOST: ${{ secrets.EC2_HOST }}
+            EC2_USER: ${{ secrets.EC2_USER }}
+          run: |
+            ssh "$EC2_USER@$EC2_HOST" '
+              set -e
+              cd ~/taskmanager
+              sudo docker compose pull frontend
+              sudo docker compose up -d --no-deps frontend
+            '
+ 
+        - name: Deploy Backend
+          if: needs.changes.outputs.backend == 'true'
+          env:
+            EC2_HOST: ${{ secrets.EC2_HOST }}
+            EC2_USER: ${{ secrets.EC2_USER }}
+          run: |
+            ssh "$EC2_USER@$EC2_HOST" '
+              set -e
+              cd ~/taskmanager
+              sudo docker compose pull backend
+              sudo docker compose up -d --no-deps backend
+            '
+ 
+        
+ 
