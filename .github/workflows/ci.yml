@@ -207,102 +207,53 @@ jobs:
            ssh "$EC2_USER@$EC2_HOST" "mkdir -p ~/taskmanager/database/migrations"
            scp database/migrations/001_create_tasks.sql "$EC2_USER@$EC2_HOST:~/taskmanager/database/migrations/001_create_tasks.sql" 
  
-        - name: Retrieve Current Image Tags from EC2
-          id: retrieve-image-tags
+        - name: send image tags to EC2
           env:
             EC2_HOST: ${{ secrets.EC2_HOST }}
             EC2_USER: ${{ secrets.EC2_USER }}
-          run: |
-             ssh "$EC2_USER@$EC2_HOST" '
-              set -e
-              cd ~/taskmanager
- 
-              test -f .env
- 
-              grep "^FRONTEND_IMAGE_TAG=" .env
-              grep "^BACKEND_IMAGE_TAG=" .env
-              ' >> "$GITHUB_OUTPUT" 
-
-        - name: Calculate Final Image Tags
-          id: final-tags
-          env:
-            GIT_COMMIT: ${{ github.sha }}
+            GITHUB_COMMIT: ${{ github.sha }}
             FRONTEND_CHANGED: ${{ needs.changes.outputs.frontend }}
             BACKEND_CHANGED: ${{ needs.changes.outputs.backend }}
-            OLD_FRONTEND_TAG: ${{ steps.retrieve-image-tags.outputs.FRONTEND_IMAGE_TAG }}
-            OLD_BACKEND_TAG: ${{ steps.retrieve-image-tags.outputs.BACKEND_IMAGE_TAG }}
-          run: |
-            if [ "$FRONTEND_CHANGED" = "true" ]; then
-              FRONTEND_TAG="$GIT_COMMIT"
-            else
-              FRONTEND_TAG="$OLD_FRONTEND_TAG"
-            fi
-        
-            if [ "$BACKEND_CHANGED" = "true" ]; then
-              BACKEND_TAG="$GIT_COMMIT"
-            else
-              BACKEND_TAG="$OLD_BACKEND_TAG"
-            fi
-        
-            echo "frontend_tag=$FRONTEND_TAG" >> "$GITHUB_OUTPUT"
-            echo "backend_tag=$BACKEND_TAG" >> "$GITHUB_OUTPUT"
-       
-        - name: Retrieve DB password from AWS Secrets Manager and Image Tags
-          env:
-            EC2_HOST: ${{ secrets.EC2_HOST }}
-            EC2_USER: ${{ secrets.EC2_USER }}
-            FRONTEND_TAG: ${{ steps.final-tags.outputs.frontend_tag }}
-            BACKEND_TAG: ${{ steps.final-tags.outputs.backend_tag }}
+
           run: |
             ssh "$EC2_USER@$EC2_HOST" \
-            "FRONTEND_TAG='$FRONTEND_TAG' BACKEND_TAG='$BACKEND_TAG' bash -s" <<'REMOTE'
+            "FRONTEND_CHANGED='$FRONTEND_CHANGED' BACKEND_CHANGED='$BACKEND_CHANGED' GITHUB_COMMIT='$GITHUB_COMMIT' bash -s" \
+            <<'REMOTE'
             set -euo pipefail
  
-            cd ~/taskmanager
- 
-            DB_PASSWORD=$(aws secretsmanager get-secret-value \
-            --secret-id taskmanager/prod/database \
-            --region eu-north-1 \
-            --query SecretString \
-            --output text |
-            jq -er ".DB_PASSWORD")
- 
-            umask 077
-           
-            printf 'DB_PASSWORD=%s\nFRONTEND_IMAGE_TAG=%s\nBACKEND_IMAGE_TAG=%s\n' \
-             "$DB_PASSWORD" "$FRONTEND_TAG" "$BACKEND_TAG" > .env.tmp 
-           
-            chmod 600 .env.tmp 
-           
-            mv .env.tmp .env
-            REMOTE
-       
- 
-        - name: Deploy Frontend
-          if: needs.changes.outputs.frontend == 'true'
-          env:
-            EC2_HOST: ${{ secrets.EC2_HOST }}
-            EC2_USER: ${{ secrets.EC2_USER }}
-          run: |
-            ssh "$EC2_USER@$EC2_HOST" '
-              set -e
-              cd ~/taskmanager
+            cd ~/taskmanager 
+
+            test -f .env 
+
+            chmod 600 .env
+
+            if [ "$FRONTEND_CHANGED" = "true" ]; then
+              sed -i "s/^FRONTEND_IMAGE_TAG=.*/FRONTEND_IMAGE_TAG=$GITHUB_COMMIT/" .env 
+
               sudo docker compose pull frontend
               sudo docker compose up -d --no-deps frontend
-            '
- 
-        - name: Deploy Backend
-          if: needs.changes.outputs.backend == 'true'
-          env:
-            EC2_HOST: ${{ secrets.EC2_HOST }}
-            EC2_USER: ${{ secrets.EC2_USER }}
-          run: |
-            ssh "$EC2_USER@$EC2_HOST" '
-              set -e
-              cd ~/taskmanager
+            fi
+
+            if [ "$BACKEND_CHANGED" = "true" ]; then
+              sed -i "s/^BACKEND_IMAGE_TAG=.*/BACKEND_IMAGE_TAG=$GITHUB_COMMIT/" .env
+              
               sudo docker compose pull backend
               sudo docker compose up -d --no-deps backend
+            fi
+            
+            REMOTE
             '
+
+        - name: Health Verification
+          env:
+            EC2_HOST: ${{ secrets.EC2_HOST }}
+          run: |
+            curl --fail --silent --show-error --retry 5 --retry-delay 5  http://$EC2_HOST 
+
+            curl --fail --silent --show-error --retry 5 --retry-delay 5  http://$EC2_HOST/api/tasks 
+
+
+
  
         
  
