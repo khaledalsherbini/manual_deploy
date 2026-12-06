@@ -11,7 +11,7 @@ COPY . .
 RUN npm run build
 
 
-FROM nginxinc/nginx-unprivileged:alpine 
+FROM nginxinc/nginx-unprivileged:alpine AS production
 
 USER root
 RUN apk upgrade --no-cache

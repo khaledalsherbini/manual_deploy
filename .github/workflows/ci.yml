@@ -98,6 +98,7 @@ jobs:
           tags: khaledalsherbini/taskmanager-frontend:${{ github.sha }}
           cache-from: type=gha,scope=frontend
           cache-to: type=gha,mode=max,scope=frontend
+          no-cache-filters: production
 
 
       - name: Trivy Security Scan for Frontend
